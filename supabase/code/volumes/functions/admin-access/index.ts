@@ -269,9 +269,10 @@ Deno.serve(async (req) => {
       }
 
       if (action === "student_lookup") {
-        const { data, error } = await admin.rpc("support_student_access", {
-          p_email: email,
-        });
+        const { data, error } = await admin.rpc(
+          "support_student_access_details",
+          { p_email: email },
+        );
 
         if (error) {
           throw new Error(
