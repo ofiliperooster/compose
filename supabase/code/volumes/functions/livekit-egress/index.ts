@@ -5,6 +5,8 @@ import {
   EncodedFileType,
   EncodingOptionsPreset,
   S3Upload,
+  StreamOutput,
+  StreamProtocol,
   WebhookReceiver,
 } from "livekit-server-sdk";
 
@@ -44,6 +46,20 @@ function requiredEnv(name: string) {
   const value = Deno.env.get(name)?.trim();
   if (!value) throw new Error(`${name} não configurada`);
   return value;
+}
+
+function gcoreTestPushUrl(sessionId: string) {
+  const testSessionId = Deno.env.get("GCORE_TEST_SESSION_ID")?.trim();
+  if (!testSessionId || sessionId !== testSessionId) return null;
+  const server = requiredEnv("GCORE_RTMPS_SERVER");
+  const streamKey = requiredEnv("GCORE_STREAM_KEY");
+  const parsed = new URL(server);
+  if (parsed.protocol !== "rtmps:" || !parsed.hostname.endsWith(".gvideo.co") ||
+      parsed.username || parsed.password || parsed.search || parsed.hash || !parsed.pathname.endsWith("/in/")) {
+    throw new Error("GCORE_RTMPS_SERVER inválido");
+  }
+  if (/\s/.test(streamKey)) throw new Error("GCORE_STREAM_KEY inválida");
+  return `${server}${streamKey}`;
 }
 
 function liveKitHttpUrl(value: string) {
@@ -105,9 +121,12 @@ async function persistEgressInfo(info: EgressInfoLike, sessionId?: string) {
 
   const state = recordingState(info.status);
   const filepath = session.recording_filepath || info.fileResults?.[0]?.filename || null;
+  const isGcoreTest = session.id === Deno.env.get("GCORE_TEST_SESSION_ID")?.trim();
   const update: Record<string, unknown> = {
     recording_status: state,
-    recording_error: state === "failed" ? (info.error || info.details || "A gravação não foi concluída") : null,
+    recording_error: state === "failed"
+      ? isGcoreTest ? "A saída Gcore ou a gravação da live de teste falhou" : (info.error || info.details || "A gravação não foi concluída")
+      : null,
   };
   if (info.egressId) update.recording_egress_id = info.egressId;
   if (filepath) update.recording_filepath = filepath;
@@ -159,8 +178,14 @@ async function authorizeStaff(req: Request) {
   const token = authorization.replace(/^Bearer\s+/i, "");
   const { data: { user }, error: userError } = await supabase.auth.getUser(token);
   if (userError || !user) throw new Error("Não autorizado");
-  const { data: profile } = await supabase.from("profiles").select("role").eq("id", user.id).maybeSingle();
-  if (!profile || (profile.role !== "admin" && profile.role !== "support")) throw new Error("Apenas a equipe pode controlar gravações");
+  const [{ data: profile, error: profileError }, panelAccess] = await Promise.all([
+    supabase.from("profiles").select("role").eq("id", user.id).maybeSingle(),
+    serviceClient().from("admin_accounts").select("user_id").eq("user_id", user.id).eq("active", true).maybeSingle(),
+  ]);
+  if (profileError) console.error("Profile lookup failed", profileError);
+  if (panelAccess.error) console.error("Panel access lookup failed", panelAccess.error);
+  const isLegacyStaff = profile?.role === "admin" || profile?.role === "support";
+  if (!isLegacyStaff && !panelAccess.data) throw new Error("Apenas a equipe pode controlar gravações");
   return user;
 }
 
@@ -230,6 +255,10 @@ Deno.serve(async (req) => {
         return json({ error: "O estúdio ainda não está preparado" }, 409);
       }
 
+      // Validate pilot secrets before claiming the recording row. The key is
+      // never returned to the client or stored in the database.
+      const gcorePushUrl = gcoreTestPushUrl(session.id);
+
       const filepath = `lives/${session.id}/${Date.now()}.mp4`;
       const { data: claimed, error: claimError } = await admin.rpc("claim_live_recording_start", {
         p_session_id: session.id,
@@ -263,9 +292,13 @@ Deno.serve(async (req) => {
         // the internal `http://kong:8000` URL used by Edge Functions. Always
         // prefer the externally reachable Supabase domain for callbacks.
         const webhookUrl = `${publicSupabaseUrl()}/functions/v1/livekit-egress?webhook=1`;
-        const info = await egress.startRoomCompositeEgress(session.livekit_room, { file: output }, {
+        const stream = gcorePushUrl ? new StreamOutput({
+          protocol: StreamProtocol.RTMP,
+          urls: [gcorePushUrl],
+        }) : undefined;
+        const info = await egress.startRoomCompositeEgress(session.livekit_room, { file: output, stream }, {
           layout: "single-speaker",
-          encodingOptions: EncodingOptionsPreset.H264_720P_30,
+          encodingOptions: EncodingOptionsPreset.H264_1080P_30,
           audioOnly: false,
           videoOnly: false,
           webhooks: [{ url: webhookUrl, signingKey: apiKey }],
@@ -301,12 +334,13 @@ Deno.serve(async (req) => {
             recording_status: startedEgressId ? recordingState(recoveryInfo?.status ?? EGRESS_ENDING) : "failed",
             recording_egress_id: startedEgressId ?? null,
             recording_filepath: filepath,
-            recording_error: error instanceof Error ? error.message : "Não foi possível iniciar a gravação",
+            recording_error: gcorePushUrl ? "Não foi possível iniciar a saída Gcore da live de teste" : error instanceof Error ? error.message : "Não foi possível iniciar a gravação",
           }).eq("id", session.id);
           if (repair.error) {
             console.error("Não foi possível preservar o vínculo da gravação", repair.error);
           }
         }
+        if (gcorePushUrl) throw new Error("Não foi possível iniciar a saída Gcore da live de teste");
         throw error;
       }
     }
