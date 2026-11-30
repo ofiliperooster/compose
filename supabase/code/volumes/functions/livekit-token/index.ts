@@ -91,7 +91,7 @@ Deno.serve(async (req) => {
 
     const isGcoreTestAudience = body.role === "audience" &&
       session.id === Deno.env.get("GCORE_TEST_SESSION_ID")?.trim() &&
-      user.email?.trim().toLowerCase() === "svh.filipe@gmail.com";
+      true;
     let gcorePlayerUrl: string | undefined;
     if (isGcoreTestAudience) {
       const configured = Deno.env.get("GCORE_TEST_PLAYER_URL")?.trim();
