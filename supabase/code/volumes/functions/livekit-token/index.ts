@@ -27,7 +27,6 @@ Deno.serve(async (req) => {
     const livekitUrl = Deno.env.get("LIVEKIT_URL")?.trim();
     const apiKey = Deno.env.get("LIVEKIT_API_KEY")?.trim();
     const apiSecret = Deno.env.get("LIVEKIT_API_SECRET")?.trim();
-
     if (!livekitUrl || !apiKey || !apiSecret) {
       console.error("LiveKit credentials are not configured");
       return json({ error: "Transmissão ainda não configurada" }, 503);
@@ -41,22 +40,14 @@ Deno.serve(async (req) => {
     const authorization = req.headers.get("Authorization");
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
-
-    if (!authorization || !supabaseUrl || !anonKey) {
-      return json({ error: "Não autorizado" }, 401);
-    }
+    if (!authorization || !supabaseUrl || !anonKey) return json({ error: "Não autorizado" }, 401);
 
     const supabase = createClient(supabaseUrl, anonKey, {
       global: { headers: { Authorization: authorization } },
       auth: { persistSession: false, autoRefreshToken: false },
     });
-
     const accessToken = authorization.replace(/^Bearer\s+/i, "");
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser(accessToken);
-
+    const { data: { user }, error: userError } = await supabase.auth.getUser(accessToken);
     if (userError || !user) return json({ error: "Não autorizado" }, 401);
 
     const { data: session, error: sessionError } = await supabase
@@ -64,7 +55,6 @@ Deno.serve(async (req) => {
       .select("id, status, livekit_room")
       .eq("id", body.session_id)
       .maybeSingle();
-
     if (sessionError || !session?.livekit_room) {
       console.error("Live lookup failed", sessionError);
       return json({ error: "Live não encontrada" }, 404);
@@ -75,26 +65,14 @@ Deno.serve(async (req) => {
     }
 
     if (body.role === "publisher") {
-      const [
-        { data: profile, error: profileError },
-        { data: panelAccess, error: panelAccessError },
-      ] = await Promise.all([
-        supabase
-          .from("profiles")
-          .select("role")
-          .eq("id", user.id)
-          .maybeSingle(),
+      const [{ data: profile, error: profileError }, { data: panelAccess, error: panelAccessError }] = await Promise.all([
+        supabase.from("profiles").select("role").eq("id", user.id).maybeSingle(),
         supabase.rpc("current_admin_access"),
       ]);
-
       if (profileError) console.error("Profile lookup failed", profileError);
       if (panelAccessError) console.error("Panel access lookup failed", panelAccessError);
-
-      const isLegacyStaff =
-        profile?.role === "admin" || profile?.role === "support";
-      const hasActivePanelAccess =
-        panelAccess?.active === true && panelAccess?.user_id === user.id;
-
+      const isLegacyStaff = profile?.role === "admin" || profile?.role === "support";
+      const hasActivePanelAccess = panelAccess?.active === true && panelAccess?.user_id === user.id;
       if (!isLegacyStaff && !hasActivePanelAccess) {
         return json({ error: "Somente a equipe pode transmitir" }, 403);
       }
@@ -103,7 +81,6 @@ Deno.serve(async (req) => {
     const expiresIn = 4 * 60 * 60;
     const identity = `${body.role === "publisher" ? "host" : "viewer"}:${user.id}`;
     const token = new AccessToken(apiKey, apiSecret, { identity, ttl: expiresIn });
-
     token.addGrant({
       roomJoin: true,
       room: session.livekit_room,
@@ -112,6 +89,21 @@ Deno.serve(async (req) => {
       canPublishData: false,
     });
 
+    const isGcoreTestAudience = body.role === "audience" &&
+      session.id === Deno.env.get("GCORE_TEST_SESSION_ID")?.trim() &&
+      user.email?.trim().toLowerCase() === "svh.filipe@gmail.com";
+    let gcorePlayerUrl: string | undefined;
+    if (isGcoreTestAudience) {
+      const configured = Deno.env.get("GCORE_TEST_PLAYER_URL")?.trim();
+      if (!configured) return json({ error: "Player Gcore do teste não configurado" }, 503);
+      const parsed = new URL(configured);
+      if (parsed.protocol !== "https:" || parsed.hostname !== "player.gvideo.co" ||
+          !/^\/streams\/[A-Za-z0-9_-]+\/?$/.test(parsed.pathname) || parsed.search || parsed.hash) {
+        return json({ error: "Player Gcore do teste inválido" }, 503);
+      }
+      gcorePlayerUrl = configured;
+    }
+
     return json({
       url: livekitUrl,
       room: session.livekit_room,
@@ -119,6 +111,7 @@ Deno.serve(async (req) => {
       identity,
       role: body.role,
       expires_in: expiresIn,
+      ...(gcorePlayerUrl ? { gcore_player_url: gcorePlayerUrl } : {}),
     });
   } catch (error) {
     console.error("livekit-token failed", error);
