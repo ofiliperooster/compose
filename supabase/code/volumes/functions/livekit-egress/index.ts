@@ -67,9 +67,11 @@ type GcoreStream = {
   id: number;
   push_url: string;
   backup_push_url?: string | null;
+  token?: string | null;
   iframe_url: string;
   hls_cmaf_url: string;
   live?: boolean;
+  backup_live?: boolean;
   active?: boolean;
 };
 
@@ -93,7 +95,7 @@ function validateGcoreStream(stream: GcoreStream) {
       !/^\/cmaf\/[A-Za-z0-9_-]+\/master\.m3u8$/.test(hls.pathname)) {
     throw new Error("A Gcore retornou endereços de transmissão inválidos");
   }
-  return { pushUrl: stream.push_url.replace(/^rtmp:/, "rtmps:"), playerUrl: stream.iframe_url,
+  return { pushUrl: safeGcoreIngestUrl(stream.push_url, stream.token), playerUrl: stream.iframe_url,
     hlsUrl: stream.hls_cmaf_url };
 }
 
@@ -149,7 +151,9 @@ async function getOrCreateGcoreStream(admin: ReturnType<typeof serviceClient>, s
   return addresses;
 }
 
-function safeGcoreIngestUrl(value: string | null | undefined): string | null {
+function safeGcoreIngestUrl(value: string, token?: string | null): string;
+function safeGcoreIngestUrl(value: string | null | undefined, token?: string | null): string | null;
+function safeGcoreIngestUrl(value: string | null | undefined, token?: string | null): string | null {
   if (!value) return null;
   const parsed = new URL(value);
   if (!["rtmp:", "rtmps:"].includes(parsed.protocol) ||
@@ -157,7 +161,16 @@ function safeGcoreIngestUrl(value: string | null | undefined): string | null {
       !parsed.pathname.startsWith("/in/")) {
     throw new Error("A Gcore retornou uma URL de ingestão inválida");
   }
-  return value.replace(/^rtmp:/i, "rtmps:");
+  // Gcore authenticates PUSH ingest with a token after '?' (or as an extra
+  // path segment). Without it the server accepts TCP and closes RTMPS at once.
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  if (!parsed.search && segments.length < 3) {
+    if (!token || !/^[A-Za-z0-9_-]{8,}$/.test(token)) {
+      throw new Error("A Gcore não forneceu token de ingestão");
+    }
+    parsed.search = `?${token}`;
+  }
+  return parsed.toString().replace(/^rtmp:/i, "rtmps:");
 }
 
 async function setGcoreStatus(
@@ -182,7 +195,7 @@ async function reconcileGcoreOutput(
       ![EGRESS_STARTING, EGRESS_ACTIVE].includes(Number(info.status))) return;
 
   const lookup = await admin.from("live_gcore_streams")
-    .select("stream_id,status").eq("session_id", session.id).maybeSingle();
+    .select("stream_id,status,created_at").eq("session_id", session.id).maybeSingle();
   if (lookup.error) throw lookup.error;
 
   // An Egress stream can fail while the MP4 output and overall Egress stay
@@ -210,7 +223,7 @@ async function reconcileGcoreOutput(
 
   const remote = await gcoreRequest(`/${lookup.data.stream_id}`);
   const primary = validateGcoreStream(remote).pushUrl;
-  const backup = safeGcoreIngestUrl(remote.backup_push_url);
+  const backup = safeGcoreIngestUrl(remote.backup_push_url, remote.token);
   const allowedUrls = new Set([primary, backup].filter((url): url is string => !!url));
   const outputs = (info.streamResults ?? []).filter(
     (output) => !!output.url && allowedUrls.has(output.url),
@@ -220,13 +233,21 @@ async function reconcileGcoreOutput(
   const failedOutput = outputs.filter((output) => output.status === 2).at(-1);
 
   // Egress being active does not prove that Gcore is receiving the stream.
-  if (remote.live === true && (activeOutput || outputs.length === 0)) {
+  const receiving = activeOutput?.url === backup
+    ? remote.backup_live === true
+    : activeOutput?.url === primary
+    ? remote.live === true
+    : remote.live === true || remote.backup_live === true;
+  if (receiving && (activeOutput || outputs.length === 0)) {
     if (lookup.data.status !== "active") await setGcoreStatus(admin, session.id, "active", true);
     return;
   }
 
+  const initialSignalTimedOut = lookup.data.status === "pending" &&
+    Date.now() - new Date(lookup.data.created_at).getTime() > 60_000;
   const signalLost = !!failedOutput ||
-    (lookup.data.status === "active" && remote.live === false);
+    (!receiving && (remote.live === false || remote.backup_live === false) &&
+      (["active", "failed"].includes(lookup.data.status) || initialSignalTimedOut));
   if (!signalLost) return;
 
   // Immediately move viewers back to LiveKit before attempting recovery.
@@ -235,14 +256,23 @@ async function reconcileGcoreOutput(
   if (claim.error) throw claim.error;
   if (!claim.data) return;
 
-  const currentUrl = activeOutput?.url ?? failedOutput?.url ?? primary;
+  const currentUrl = activeOutput?.url ?? failedOutput?.url ?? gcoreOutputs.at(-1)?.url;
   const nextUrl = currentUrl === primary && backup ? backup : primary;
+  console.warn("Gcore ingest reconnecting", {
+    sessionId: session.id,
+    streamId: lookup.data.stream_id,
+    destination: nextUrl === backup ? "backup" : "primary",
+    primaryLive: remote.live === true,
+    backupLive: remote.backup_live === true,
+  });
   // A failed output must be removed before it can be added again.
-  try {
-    await egress.updateStream(session.recording_egress_id, [], [currentUrl]);
-  } catch {
-    // LiveKit may already have removed the failed output. Still try the backup.
-    console.error("Could not remove the failed Gcore output; attempting reattach");
+  if (currentUrl) {
+    try {
+      await egress.updateStream(session.recording_egress_id, [], [currentUrl]);
+    } catch {
+      // LiveKit may already have removed the failed output. Still try the replacement.
+      console.error("Could not remove the failed Gcore output; attempting reattach");
+    }
   }
   await egress.updateStream(session.recording_egress_id, [nextUrl]);
   // Keep status=failed until a later check confirms Gcore live=true.
