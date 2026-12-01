@@ -62,6 +62,84 @@ function gcoreTestPushUrl(sessionId: string) {
   return `${server}${streamKey}`;
 }
 
+type GcoreStream = { id: number; push_url: string; iframe_url: string; hls_cmaf_url: string };
+
+function gcoreAutoEnabled(sessionId: string) {
+  if (Deno.env.get("GCORE_AUTO_ENABLED")?.trim().toLowerCase() !== "true") return false;
+  if (sessionId === Deno.env.get("GCORE_TEST_SESSION_ID")?.trim()) return false;
+  const testSession = Deno.env.get("GCORE_AUTO_TEST_SESSION_ID")?.trim();
+  return !testSession || testSession === sessionId;
+}
+
+function validateGcoreStream(stream: GcoreStream) {
+  const push = new URL(stream.push_url);
+  const player = new URL(stream.iframe_url);
+  const hls = new URL(stream.hls_cmaf_url);
+  if (!Number.isSafeInteger(stream.id) || stream.id <= 0 ||
+      !["rtmp:", "rtmps:"].includes(push.protocol) || !push.hostname.endsWith(".gvideo.co") ||
+      push.username || push.password ||
+      player.protocol !== "https:" ||
+      !(player.hostname === "player.gvideo.co" || player.hostname.endsWith(".gvideo.io")) ||
+      hls.protocol !== "https:" || !hls.hostname.endsWith(".gvideo.io") ||
+      !/^\/cmaf\/[A-Za-z0-9_-]+\/master\.m3u8$/.test(hls.pathname)) {
+    throw new Error("A Gcore retornou endereços de transmissão inválidos");
+  }
+  return { pushUrl: stream.push_url.replace(/^rtmp:/, "rtmps:"), playerUrl: stream.iframe_url,
+    hlsUrl: stream.hls_cmaf_url };
+}
+
+async function gcoreRequest(path: string, init?: RequestInit) {
+  const response = await fetch(`https://api.gcore.com/streaming/streams${path}`, {
+    ...init,
+    headers: {
+      Authorization: `apikey ${requiredEnv("GCORE_API_KEY")}`,
+      "Content-Type": "application/json",
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) {
+    // The response body can contain the push URL or stream key.
+    throw new Error(`A API da Gcore respondeu ${response.status}`);
+  }
+  return response.json() as Promise<GcoreStream>;
+}
+
+async function getOrCreateGcoreStream(admin: ReturnType<typeof serviceClient>, session: { id: string }) {
+  const existing = await admin.from("live_gcore_streams")
+    .select("stream_id").eq("session_id", session.id).maybeSingle();
+  if (existing.error) throw new Error("Não foi possível consultar a transmissão Gcore");
+  if (existing.data) {
+    return validateGcoreStream(await gcoreRequest(`/${existing.data.stream_id}`));
+  }
+
+  const stream = await gcoreRequest("", {
+    method: "POST",
+    body: JSON.stringify({
+      name: `Casa de Isabel ${session.id}`,
+      active: true,
+      pull: false,
+      auto_record: false,
+      dvr_enabled: false,
+    }),
+  });
+  const addresses = validateGcoreStream(stream);
+  const persisted = await admin.from("live_gcore_streams").insert({
+    session_id: session.id,
+    stream_id: stream.id,
+    player_url: addresses.playerUrl,
+    hls_url: addresses.hlsUrl,
+  });
+  if (persisted.error) {
+    // A retry can reuse a concurrently persisted mapping. Avoid returning an
+    // unlinked stream, whose player would be invisible to the audience.
+    const raced = await admin.from("live_gcore_streams")
+      .select("stream_id").eq("session_id", session.id).maybeSingle();
+    if (raced.data) return validateGcoreStream(await gcoreRequest(`/${raced.data.stream_id}`));
+    throw new Error("Não foi possível vincular a transmissão Gcore à live");
+  }
+  return addresses;
+}
+
 function liveKitHttpUrl(value: string) {
   return value.replace(/^wss:/i, "https:").replace(/^ws:/i, "http:");
 }
@@ -121,11 +199,12 @@ async function persistEgressInfo(info: EgressInfoLike, sessionId?: string) {
 
   const state = recordingState(info.status);
   const filepath = session.recording_filepath || info.fileResults?.[0]?.filename || null;
-  const isGcoreTest = session.id === Deno.env.get("GCORE_TEST_SESSION_ID")?.trim();
+  const usesGcore = session.id === Deno.env.get("GCORE_TEST_SESSION_ID")?.trim() ||
+    gcoreAutoEnabled(session.id);
   const update: Record<string, unknown> = {
     recording_status: state,
     recording_error: state === "failed"
-      ? isGcoreTest ? "A saída Gcore ou a gravação da live de teste falhou" : (info.error || info.details || "A gravação não foi concluída")
+      ? usesGcore ? "A saída Gcore ou a gravação da live falhou" : (info.error || info.details || "A gravação não foi concluída")
       : null,
   };
   if (info.egressId) update.recording_egress_id = info.egressId;
@@ -136,10 +215,15 @@ async function persistEgressInfo(info: EgressInfoLike, sessionId?: string) {
     // um webhook repetido não pode ocultar novamente a gravação dos alunos.
   } else if (state === "failed") {
     update.recording_available = false;
-    // Never leave the publisher apparently live after automatic recording has
-    // failed. Ending the row also removes the room from the student live list;
-    // the client unmounts its publisher tracks as soon as it receives UPDATE.
-    if (["scheduled", "ready", "live"].includes(session.status)) {
+    if (usesGcore) {
+      const disabled = await admin.from("live_gcore_streams")
+        .update({ status: "failed" }).eq("session_id", session.id);
+      if (disabled.error) console.error("Could not disable failed Gcore playback", disabled.error.code);
+    }
+    // A Gcore/Egress failure leaves the LiveKit publisher online so viewers
+    // can fall back to the origin. For recordings without Gcore, keep the
+    // existing behavior of ending a failed session.
+    if (!usesGcore && ["scheduled", "ready", "live"].includes(session.status)) {
       update.status = "ended";
       update.ended_at = session.ended_at || new Date().toISOString();
     }
@@ -255,9 +339,9 @@ Deno.serve(async (req) => {
         return json({ error: "O estúdio ainda não está preparado" }, 409);
       }
 
-      // Validate pilot secrets before claiming the recording row. The key is
-      // never returned to the client or stored in the database.
-      const gcorePushUrl = gcoreTestPushUrl(session.id);
+      // Preserve the existing pilot stream. API mode creates its own stream
+      // only after the atomic recording claim succeeds.
+      const pilotPushUrl = gcoreTestPushUrl(session.id);
 
       const filepath = `lives/${session.id}/${Date.now()}.mp4`;
       const { data: claimed, error: claimError } = await admin.rpc("claim_live_recording_start", {
@@ -271,7 +355,17 @@ Deno.serve(async (req) => {
       }
 
       let startedEgressId: string | undefined;
+      let gcorePushUrl: string | null = pilotPushUrl;
       try {
+        if (!gcorePushUrl && gcoreAutoEnabled(session.id)) {
+          try {
+            gcorePushUrl = (await getOrCreateGcoreStream(admin, session)).pushUrl;
+          } catch (gcoreError) {
+            // A Gcore API outage must not prevent the LiveKit room and MP4
+            // recording from starting. Viewers will use the LiveKit route.
+            console.error("Gcore setup unavailable; continuing on LiveKit", gcoreError);
+          }
+        }
         const output = new EncodedFileOutput({
           fileType: EncodedFileType.MP4,
           filepath,
@@ -292,9 +386,9 @@ Deno.serve(async (req) => {
         // the internal `http://kong:8000` URL used by Edge Functions. Always
         // prefer the externally reachable Supabase domain for callbacks.
         const webhookUrl = `${publicSupabaseUrl()}/functions/v1/livekit-egress?webhook=1`;
-        const stream = gcorePushUrl ? new StreamOutput({
+        const stream = (gcorePushUrl || gcoreAutoEnabled(session.id)) ? new StreamOutput({
           protocol: StreamProtocol.RTMP,
-          urls: [gcorePushUrl],
+          urls: gcorePushUrl ? [gcorePushUrl] : [],
         }) : undefined;
         const info = await egress.startRoomCompositeEgress(session.livekit_room, { file: output, stream }, {
           layout: "single-speaker",
@@ -304,6 +398,11 @@ Deno.serve(async (req) => {
           webhooks: [{ url: webhookUrl, signingKey: apiKey }],
         });
         startedEgressId = info.egressId;
+        if (gcorePushUrl && !pilotPushUrl) {
+          const activated = await admin.from("live_gcore_streams")
+            .update({ status: "active" }).eq("session_id", session.id);
+          if (activated.error) console.error("Gcore stream activation failed", activated.error.code);
+        }
         const result = await admin.from("live_sessions").update({
           recording_status: recordingState(info.status),
           recording_egress_id: info.egressId,
@@ -334,13 +433,13 @@ Deno.serve(async (req) => {
             recording_status: startedEgressId ? recordingState(recoveryInfo?.status ?? EGRESS_ENDING) : "failed",
             recording_egress_id: startedEgressId ?? null,
             recording_filepath: filepath,
-            recording_error: gcorePushUrl ? "Não foi possível iniciar a saída Gcore da live de teste" : error instanceof Error ? error.message : "Não foi possível iniciar a gravação",
+            recording_error: gcorePushUrl ? "Não foi possível iniciar a saída Gcore da live" : error instanceof Error ? error.message : "Não foi possível iniciar a gravação",
           }).eq("id", session.id);
           if (repair.error) {
             console.error("Não foi possível preservar o vínculo da gravação", repair.error);
           }
         }
-        if (gcorePushUrl) throw new Error("Não foi possível iniciar a saída Gcore da live de teste");
+        if (gcorePushUrl) throw new Error("Não foi possível iniciar a saída Gcore da live");
         throw error;
       }
     }
@@ -364,6 +463,23 @@ Deno.serve(async (req) => {
       if (info) await persistEgressInfo(info, session.id);
       if (!info || TERMINAL_STATUSES.has(Number(info.status))) break;
       await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+
+    if (body.action === "status" && gcoreAutoEnabled(session.id) &&
+        info && [EGRESS_STARTING, EGRESS_ACTIVE].includes(Number(info.status))) {
+      const linked = await admin.from("live_gcore_streams")
+        .select("status").eq("session_id", session.id).maybeSingle();
+      if (!linked.error && linked.data?.status !== "active") {
+        try {
+          const stream = await getOrCreateGcoreStream(admin, session);
+          await egress.updateStream(session.recording_egress_id, [stream.pushUrl]);
+          const activated = await admin.from("live_gcore_streams")
+            .update({ status: "active" }).eq("session_id", session.id);
+          if (activated.error) throw activated.error;
+        } catch (gcoreError) {
+          console.error("Gcore recovery will retry on next status check", gcoreError);
+        }
+      }
     }
 
     const { data: updated } = await admin.from("live_sessions").select("*").eq("id", session.id).single();

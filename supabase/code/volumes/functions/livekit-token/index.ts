@@ -89,10 +89,27 @@ Deno.serve(async (req) => {
       canPublishData: false,
     });
 
+    // The session lookup above is governed by RLS. Every authorized member
+    // of the private test group may use the same pilot player.
     const isGcoreTestAudience = body.role === "audience" &&
-      session.id === Deno.env.get("GCORE_TEST_SESSION_ID")?.trim() &&
-      true;
+      session.id === Deno.env.get("GCORE_TEST_SESSION_ID")?.trim();
     let gcorePlayerUrl: string | undefined;
+    let gcoreHlsUrl: string | undefined;
+    if (body.role === "audience" && !isGcoreTestAudience) {
+      const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")?.trim();
+      if (serviceKey) {
+        const admin = createClient(supabaseUrl, serviceKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+        });
+        const linked = await admin.from("live_gcore_streams")
+          .select("player_url,hls_url,status").eq("session_id", session.id).maybeSingle();
+        if (linked.error) console.error("Gcore player lookup failed", linked.error.code);
+        if (linked.data?.status === "active") {
+          gcorePlayerUrl = linked.data.player_url;
+          gcoreHlsUrl = linked.data.hls_url;
+        }
+      }
+    }
     if (isGcoreTestAudience) {
       const configured = Deno.env.get("GCORE_TEST_PLAYER_URL")?.trim();
       if (!configured) return json({ error: "Player Gcore do teste não configurado" }, 503);
@@ -104,6 +121,21 @@ Deno.serve(async (req) => {
       gcorePlayerUrl = configured;
     }
 
+    if (gcorePlayerUrl) {
+      const player = new URL(gcorePlayerUrl);
+      if (player.protocol !== "https:" ||
+          !(player.hostname === "player.gvideo.co" || player.hostname.endsWith(".gvideo.io"))) {
+        return json({ error: "Player Gcore inválido" }, 503);
+      }
+    }
+    if (gcoreHlsUrl) {
+      const hls = new URL(gcoreHlsUrl);
+      if (hls.protocol !== "https:" || !hls.hostname.endsWith(".gvideo.io") ||
+          !/^\/cmaf\/[A-Za-z0-9_-]+\/master\.m3u8$/.test(hls.pathname)) {
+        return json({ error: "Manifesto Gcore inválido" }, 503);
+      }
+    }
+
     return json({
       url: livekitUrl,
       room: session.livekit_room,
@@ -112,6 +144,7 @@ Deno.serve(async (req) => {
       role: body.role,
       expires_in: expiresIn,
       ...(gcorePlayerUrl ? { gcore_player_url: gcorePlayerUrl } : {}),
+      ...(gcoreHlsUrl ? { gcore_hls_url: gcoreHlsUrl } : {}),
     });
   } catch (error) {
     console.error("livekit-token failed", error);
