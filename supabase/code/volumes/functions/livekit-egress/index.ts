@@ -195,7 +195,7 @@ async function reconcileGcoreOutput(
       ![EGRESS_STARTING, EGRESS_ACTIVE].includes(Number(info.status))) return;
 
   const lookup = await admin.from("live_gcore_streams")
-    .select("stream_id,status,created_at").eq("session_id", session.id).maybeSingle();
+    .select("stream_id,status,created_at,recovery_attempts").eq("session_id", session.id).maybeSingle();
   if (lookup.error) throw lookup.error;
 
   // An Egress stream can fail while the MP4 output and overall Egress stay
@@ -257,7 +257,11 @@ async function reconcileGcoreOutput(
   if (!claim.data) return;
 
   const currentUrl = activeOutput?.url ?? failedOutput?.url ?? gcoreOutputs.at(-1)?.url;
-  const nextUrl = currentUrl === primary && backup ? backup : primary;
+  // Egress may mask the ingest token in a reported URL. Rotate by the
+  // persisted attempt number instead of comparing secret-bearing URLs.
+  const nextUrl = backup && Number(lookup.data.recovery_attempts ?? 0) % 2 === 0
+    ? backup
+    : primary;
   console.warn("Gcore ingest reconnecting", {
     sessionId: session.id,
     streamId: lookup.data.stream_id,
@@ -265,16 +269,31 @@ async function reconcileGcoreOutput(
     primaryLive: remote.live === true,
     backupLive: remote.backup_live === true,
   });
-  // A failed output must be removed before it can be added again.
-  if (currentUrl) {
+  if (currentUrl === nextUrl) {
+    // No backup URL was supplied; LiveKit cannot add an existing URL twice.
     try {
       await egress.updateStream(session.recording_egress_id, [], [currentUrl]);
     } catch {
-      // LiveKit may already have removed the failed output. Still try the replacement.
-      console.error("Could not remove the failed Gcore output; attempting reattach");
+      // The failed output may have been removed by Egress already.
+    }
+    await egress.updateStream(session.recording_egress_id, [nextUrl]);
+  } else {
+    // Replace the destination in one RPC to reduce Edge Function wall time.
+    try {
+      await egress.updateStream(
+        session.recording_egress_id,
+        [nextUrl],
+        currentUrl ? [currentUrl] : [],
+      );
+    } catch {
+      // A masked or already removed URL cannot be removed by UpdateStream.
+      console.warn("Gcore output replacement failed; trying add-only", {
+        sessionId: session.id,
+        streamId: lookup.data.stream_id,
+      });
+      await egress.updateStream(session.recording_egress_id, [nextUrl]);
     }
   }
-  await egress.updateStream(session.recording_egress_id, [nextUrl]);
   // Keep status=failed until a later check confirms Gcore live=true.
   // These URLs contain the ingest token and must never be logged or stored.
 }
@@ -557,6 +576,15 @@ Deno.serve(async (req) => {
         // the internal `http://kong:8000` URL used by Edge Functions. Always
         // prefer the externally reachable Supabase domain for callbacks.
         const webhookUrl = `${publicSupabaseUrl()}/functions/v1/livekit-egress?webhook=1`;
+        if (gcorePushUrl) {
+          const ingest = new URL(gcorePushUrl);
+          console.info("Gcore Egress output configured", {
+            sessionId: session.id,
+            host: ingest.hostname,
+            protocol: ingest.protocol,
+            hasAuthentication: !!ingest.search || ingest.pathname.split("/").filter(Boolean).length > 2,
+          });
+        }
         const stream = (gcorePushUrl || gcoreAutoEnabled(session.id)) ? new StreamOutput({
           protocol: StreamProtocol.RTMP,
           urls: gcorePushUrl ? [gcorePushUrl] : [],
