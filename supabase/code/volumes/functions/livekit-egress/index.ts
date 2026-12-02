@@ -30,7 +30,7 @@ const EGRESS_FAILED = 4;
 const EGRESS_ABORTED = 5;
 const EGRESS_LIMIT_REACHED = 6;
 const TERMINAL_STATUSES = new Set([EGRESS_COMPLETE, EGRESS_FAILED, EGRESS_ABORTED, EGRESS_LIMIT_REACHED]);
-const GCORE_INGEST_GRACE_MS = 60_000;
+const GCORE_INGEST_GRACE_MS = 30_000;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -97,8 +97,8 @@ function validateGcoreStream(stream: GcoreStream) {
     throw new Error("A Gcore retornou endereços de transmissão inválidos");
   }
   return {
-    pushUrl: safeGcoreIngestUrl(stream.push_url, stream.token),
-    backupPushUrl: safeGcoreIngestUrl(stream.backup_push_url, stream.token),
+    pushUrl: safeGcoreIngestUrl(stream.push_url, stream.token, "path"),
+    backupPushUrl: safeGcoreIngestUrl(stream.backup_push_url, stream.token, "path"),
     playerUrl: stream.iframe_url,
     hlsUrl: stream.hls_cmaf_url,
   };
@@ -156,9 +156,9 @@ async function getOrCreateGcoreStream(admin: ReturnType<typeof serviceClient>, s
   return addresses;
 }
 
-function safeGcoreIngestUrl(value: string, token?: string | null): string;
-function safeGcoreIngestUrl(value: string | null | undefined, token?: string | null): string | null;
-function safeGcoreIngestUrl(value: string | null | undefined, token?: string | null): string | null {
+function safeGcoreIngestUrl(value: string, token: string | null | undefined, format: "path" | "query"): string;
+function safeGcoreIngestUrl(value: string | null | undefined, token: string | null | undefined, format: "path" | "query"): string | null;
+function safeGcoreIngestUrl(value: string | null | undefined, token: string | null | undefined, format: "path" | "query"): string | null {
   if (!value) return null;
   const parsed = new URL(value);
   if (!["rtmp:", "rtmps:"].includes(parsed.protocol) ||
@@ -166,19 +166,17 @@ function safeGcoreIngestUrl(value: string | null | undefined, token?: string | n
       !parsed.pathname.startsWith("/in/")) {
     throw new Error("A Gcore retornou uma URL de ingestão inválida");
   }
-  // Gcore authenticates PUSH ingest with a token after '?' (or as an extra
-  // path segment). Without it the server accepts TCP and closes RTMPS at once.
+  // Gcore documents both /in/stream?token and /in/stream/token. Preserve the
+  // API-issued stream name and token; only change their separator.
   const segments = parsed.pathname.split("/").filter(Boolean);
-  if (token && parsed.search && parsed.search.slice(1) !== token) {
-    // Never send a key that disagrees with the API's token field.
+  if (!token || !/^[A-Za-z0-9_-]{8,}$/.test(token) || parsed.hash ||
+      (parsed.search && parsed.search.slice(1) !== token) ||
+      (segments.length === 3 && segments[2] !== token) ||
+      segments.length < 2 || segments.length > 3 || segments[0] !== "in") {
     throw new Error("A Gcore retornou uma chave de ingestão inconsistente");
   }
-  if (!parsed.search && segments.length < 3) {
-    if (!token || !/^[A-Za-z0-9_-]{8,}$/.test(token)) {
-      throw new Error("A Gcore não forneceu token de ingestão");
-    }
-    parsed.search = `?${token}`;
-  }
+  parsed.pathname = format === "path" ? `/in/${segments[1]}/${token}` : `/in/${segments[1]}`;
+  parsed.search = format === "query" ? `?${token}` : "";
   return parsed.toString().replace(/^rtmp:/i, "rtmps:");
 }
 
@@ -237,8 +235,12 @@ async function reconcileGcoreOutput(
 
   const remote = await gcoreRequest(`/${lookup.data.stream_id}`);
   const primary = validateGcoreStream(remote).pushUrl;
-  const backup = safeGcoreIngestUrl(remote.backup_push_url, remote.token);
-  const allowedUrls = new Set([primary, backup].filter((url): url is string => !!url));
+  const primaryQuery = safeGcoreIngestUrl(remote.push_url, remote.token, "query");
+  const backup = safeGcoreIngestUrl(remote.backup_push_url, remote.token, "path");
+  const backupQuery = safeGcoreIngestUrl(remote.backup_push_url, remote.token, "query");
+  const candidates = [primary, primaryQuery, backup, backupQuery]
+    .filter((url): url is string => !!url);
+  const allowedUrls = new Set(candidates);
   const outputs = (info.streamResults ?? []).filter(
     (output) => !!output.url && allowedUrls.has(output.url),
   );
@@ -254,13 +256,16 @@ async function reconcileGcoreOutput(
   }
 
   if (lookup.data.status === "pending" && !lookup.data.recovery_after) {
-    // Older sessions may have been started before the ingest deadline was
-    // stored. Give them a full connection window instead of using the time
-    // when their Gcore stream was created during studio preparation.
+    // A recording can start while the Gcore API is unavailable. In that case
+    // the Egress has an empty stream output and needs its first destination.
+    // Older sessions also need a fresh deadline after studio preparation.
     const pending = await admin.from("live_gcore_streams").update({
       recovery_after: new Date(Date.now() + GCORE_INGEST_GRACE_MS).toISOString(),
     }).eq("session_id", session.id).is("recovery_after", null);
     if (pending.error) throw pending.error;
+    if (!(info.streamResults ?? []).length) {
+      await egress.updateStream(session.recording_egress_id, [primary]);
+    }
     return;
   }
   const initialSignalTimedOut = lookup.data.status === "pending" &&
@@ -277,37 +282,28 @@ async function reconcileGcoreOutput(
   if (claim.error) throw claim.error;
   if (!claim.data) return;
 
-  // Egress may mask the ingest token in a reported URL. Rotate by the
-  // persisted attempt number instead of comparing secret-bearing URLs.
-  const nextUrl = backup && Number(lookup.data.recovery_attempts ?? 0) % 2 === 0
-    ? backup
-    : primary;
+  // Egress may mask the ingest token in a reported URL. Rotate through the
+  // two Gcore-documented token forms, then the backup endpoint, using only
+  // the persisted attempt number. Never put the ingest key in the database.
+  const attempt = Number(lookup.data.recovery_attempts ?? 0);
+  const previousUrl = candidates[attempt % candidates.length];
+  const nextUrl = candidates[(attempt + 1) % candidates.length];
   console.warn("Gcore ingest reconnecting", {
     sessionId: session.id,
     streamId: lookup.data.stream_id,
-    destination: nextUrl === backup ? "backup" : "primary",
+    destination: nextUrl === backup || nextUrl === backupQuery ? "backup" : "primary",
+    keyFormat: nextUrl === primary || nextUrl === backup ? "path" : "query",
     primaryLive: remote.live === true,
     backupLive: remote.backup_live === true,
   });
-  // Use the unmasked URLs just fetched from Gcore to switch destinations.
-  // Merely adding a URL already attached to Egress does not restart it.
-  const previousUrl = nextUrl === backup ? primary : backup;
-  if (previousUrl) {
-    try {
-      await egress.updateStream(session.recording_egress_id, [nextUrl], [previousUrl]);
-    } catch {
-      // Egress can drop a failed output before the remove request arrives.
-      // Adding the other destination still allows the ingest to recover.
-      await egress.updateStream(session.recording_egress_id, [nextUrl]);
-    }
-  } else {
-    try {
-      await egress.updateStream(session.recording_egress_id, [], [primary]);
-    } catch {
-      // A failed output may already be absent.
-    }
-    await egress.updateStream(session.recording_egress_id, [primary]);
+  // Gcore accepts one connection per stream key. Remove the failed output
+  // before adding another form of that key; Egress may already have removed it.
+  try {
+    await egress.updateStream(session.recording_egress_id, [], [previousUrl]);
+  } catch {
+    // A failed output may already be absent.
   }
+  await egress.updateStream(session.recording_egress_id, [nextUrl]);
   // Keep status=failed until a later check confirms Gcore live=true.
   // These URLs contain the ingest token and must never be logged or stored.
 }
@@ -632,7 +628,7 @@ Deno.serve(async (req) => {
         }) : undefined;
         const info = await egress.startRoomCompositeEgress(session.livekit_room, { file: output, stream }, {
           layout: "single-speaker",
-          encodingOptions: EncodingOptionsPreset.H264_1080P_30,
+          encodingOptions: EncodingOptionsPreset.H264_720P_30,
           audioOnly: false,
           videoOnly: false,
           webhooks: [{ url: webhookUrl, signingKey: apiKey }],
