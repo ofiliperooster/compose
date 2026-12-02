@@ -46,7 +46,7 @@ async function deliver(stream, session) {
   }
   if (stream.sizeExceeded || size > 256 * 1024) throw new RelayError('message_too_large', 552);
   const raw = Buffer.concat(parts);
-  const parsed = await simpleParser(raw);
+  const parsed = await simpleParser(raw, { skipTextToHtml: true });
   const to = session.envelope.rcptTo[0]?.address?.toLowerCase();
   if (session.envelope.rcptTo.length !== 1 || !to) throw new RelayError('one_recipient_required', 550);
   if (parsed.attachments.length) throw new RelayError('attachments_not_supported', 550);
@@ -75,8 +75,13 @@ async function deliver(stream, session) {
   await audit.record(to, state);
   try {
     state.provider = 'activecampaign';
+    const text = parsed.text || '';
+    const escapedText = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const html = typeof parsed.html === 'string' && parsed.html.trim()
+      ? parsed.html
+      : `<!doctype html><html lang="pt-BR"><body><div style="white-space:pre-wrap">${escapedText}</div></body></html>`;
     await api.submit({ to, from, fromName, subject: parsed.subject || 'Casa de Isabel',
-      html: typeof parsed.html === 'string' ? parsed.html : '', text: parsed.text || '' }, state, save);
+      html, text }, state, save);
     log('activecampaign_api_accepted', state);
     await audit.record(to, state);
   } catch (error) {

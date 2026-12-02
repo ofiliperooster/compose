@@ -128,7 +128,10 @@ async function sendSupportCode(email: string, code: string, purpose: "access" | 
     auth: { user: requiredEnv("SMTP_USER"), pass: requiredEnv("SMTP_PASS") },
   });
   try {
-    await transport.sendMail({ from: { name: "Casa de Isabel", address: requiredEnv("SMTP_ADMIN_EMAIL") }, to: email,
+    const content = purpose === "device"
+      ? `Para autorizar o acesso neste dispositivo, digite o código ${code} na tela Autorizar novo aparelho. Se não foi você, ignore este e-mail.`
+      : `Seu código de acesso é ${code}. Digite o código na tela em que o solicitou. Não compartilhe este código.`;
+    await transport.sendMail({ html: `<!doctype html><html lang="pt-BR"><body><p>${content}</p></body></html>`, from: { name: "Casa de Isabel", address: requiredEnv("SMTP_ADMIN_EMAIL") }, to: email,
       subject: purpose === "device"
         ? "Código para autorizar seu dispositivo — Casa de Isabel"
         : "Seu código de acesso — Casa de Isabel",
@@ -167,6 +170,12 @@ Deno.serve(async (req) => {
       });
       const validation = await eligibility.json().catch(() => null);
       if (!eligibility.ok || validation?.status !== "eligible") return json({ error: "Não foi possível confirmar acesso ativo e vigente. O código não foi enviado." }, 403);
+      const { data: passwordStatus, error: passwordStatusError } = await admin.rpc("support_student_access_details", { p_email: email });
+      if (passwordStatusError || !passwordStatus) return json({ error: "Não foi possível confirmar o estado da senha." }, 503);
+      if (passwordStatus.courtesy_pending) return json({ error: "Envie o link de criação de senha para esta cortesia." }, 409);
+      if (action === "student_send_device_code" && !passwordStatus.password_created) {
+        return json({ error: "A aluna precisa criar a senha antes de autorizar um dispositivo." }, 409);
+      }
       const { data: attempt, error: claimError } = await admin.rpc("claim_support_access_email", { p_email: email, p_actor: user.id });
       if (claimError || !attempt) {
         const message = claimError?.message ?? "";
