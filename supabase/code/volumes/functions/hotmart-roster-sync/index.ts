@@ -107,9 +107,11 @@ async function requireStaff(req: Request) {
   const { data: userData, error: userError } = await anon.auth.getUser();
   if (userError || !userData.user) throw new Response(JSON.stringify({ error: "invalid_session" }), { status: 401 });
   const admin = serviceClient();
-  const { data: profile, error: profileError } = await admin.from("profiles").select("role").eq("id", userData.user.id).maybeSingle();
-  if (profileError || !profile || !["admin", "support"].includes(profile.role)) {
-    throw new Response(JSON.stringify({ error: "staff_required" }), { status: 403 });
+  const { data: account, error: accountError } = await admin.from("admin_accounts")
+    .select("active,permissions").eq("user_id", userData.user.id).maybeSingle();
+  if (accountError) throw new Error(`Não foi possível verificar a permissão administrativa: ${accountError.message}`);
+  if (!account?.active || !(account.permissions ?? []).includes("groups")) {
+    throw new Response(JSON.stringify({ error: "groups_permission_required" }), { status: 403 });
   }
   return { admin, userId: userData.user.id };
 }
