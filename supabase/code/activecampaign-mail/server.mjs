@@ -46,17 +46,17 @@ async function deliver(stream, session) {
   }
   if (stream.sizeExceeded || size > 256 * 1024) throw new RelayError('message_too_large', 552);
   const raw = Buffer.concat(parts);
-  const parsed = await simpleParser(raw, { skipHtmlToText: true, skipTextToHtml: true });
+  const parsed = await simpleParser(raw);
   const to = session.envelope.rcptTo[0]?.address?.toLowerCase();
   if (session.envelope.rcptTo.length !== 1 || !to) throw new RelayError('one_recipient_required', 550);
   if (parsed.attachments.length) throw new RelayError('attachments_not_supported', 550);
-  if (!parsed.messageId || !parsed.date || !Number.isFinite(parsed.date.getTime())) throw new RelayError('missing_message_identity', 550);
-  if (parsed.date.getTime() > Date.now() + 300000 || Date.now() - parsed.date.getTime() > maxAge) {
+  if (!String(parsed.html || '').trim() && !parsed.text?.trim()) throw new RelayError('empty_message_body', 550);
+  if (parsed.date && (parsed.date.getTime() > Date.now() + 300000 || Date.now() - parsed.date.getTime() > maxAge)) {
     throw new RelayError('message_expired_request_new_code', 550);
   }
   // DKIM headers can be renewed between Stalwart attempts. Use the stable
   // Message-ID plus recipient, and reject a conflicting body under that ID.
-  const id = createHmac('sha256', stateKey).update(to).update('\0').update(parsed.messageId).digest('hex');
+  const id = createHmac('sha256', stateKey).update(to).update('\0').update(parsed.messageId || raw).digest('hex');
   const fingerprint = createHmac('sha256', stateKey)
     .update(JSON.stringify([parsed.subject || '', parsed.html || '', parsed.text || ''])).digest('hex');
   const filename = join(spool, `${id}.json`);
@@ -106,7 +106,10 @@ const server = new SMTPServer({
   },
   onData(stream, session, callback) {
     exclusive(() => deliver(stream, session)).then(() => callback(null, 'Accepted by destination/provider; inbox placement unconfirmed'))
-      .catch(error => callback(error instanceof RelayError ? error : new RelayError('internal_error')));
+      .catch(error => {
+        log('smtp_submission_failed', null, { reason: error instanceof RelayError ? error.code : 'internal_error' });
+        callback(error instanceof RelayError ? error : new RelayError('internal_error'));
+      });
   },
 });
 server.on('error', () => console.error(JSON.stringify({ event: 'smtp_server_error' })));
