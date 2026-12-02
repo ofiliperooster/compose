@@ -2,7 +2,7 @@ import { createClient, type User } from "npm:@supabase/supabase-js@2.114.0";
 import { extractHotmartCohort } from "../hotmart-auth/cohort.ts";
 import { cancelledStatuses, compareSubscriptionPeriods, currentStatuses, isSubscriptionEligible, subscriptionPeriod } from "../hotmart-auth/subscription-period.ts";
 
-type AccessRequest = { email?: string };
+type AccessRequest = { email?: string; first_access?: boolean };
 type HotmartSubscription = {
   status?: string;
   transaction?: string;
@@ -447,6 +447,15 @@ Deno.serve(async (req) => {
       return json({ error: "email_mismatch", message: "O e-mail não corresponde à sessão atual." }, 403);
     }
 
+    async function eligible(details: Record<string, unknown>) {
+      if (!input.first_access) return json({ status: "eligible", ...details });
+      const { data, error } = await admin.rpc("support_student_access_details", { p_email: email });
+      if (error || !data || typeof data.password_created !== "boolean") {
+        return json({ error: "password_status_unavailable" }, 503);
+      }
+      return json({ status: "eligible", ...details, password_created: data.password_created });
+    }
+
     // Courtesy access is independent from Hotmart and from the gradual cohort
     // rollout. Expiration is enforced on every authentication/restored session.
     const courtesyGrant = await courtesyAccessGrant(admin, email);
@@ -455,8 +464,7 @@ Deno.serve(async (req) => {
         await activateCourtesyProfile(admin, currentUser, courtesyGrant);
         return json({ status: "validated", source: "courtesy", expires_at: courtesyGrant.access_expires_at });
       }
-      return json({
-        status: "eligible",
+      return eligible({
         source: "courtesy",
         full_name: email.split("@")[0],
         cohort_number: 11,
@@ -482,8 +490,7 @@ Deno.serve(async (req) => {
           product_ids: manualGrants.map((grant) => grant.product_id),
         });
       }
-      return json({
-        status: "eligible",
+      return eligible({
         source: "manual",
         full_name: primary.full_name?.trim() || email.split("@")[0],
         cohort_number: primary.cohort_number,
@@ -537,9 +544,8 @@ Deno.serve(async (req) => {
       });
     }
 
-    return json({
-      status: "eligible",
-      source: lookup.source,
+    return eligible({
+        source: lookup.source,
       full_name: primary.subscription.subscriber?.name?.trim() || email.split("@")[0],
       cohort_number: primary.cohort?.cohortNumber ?? null,
       product_ids: saved.map((match) => match.productId),
