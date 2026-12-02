@@ -168,7 +168,20 @@ Deno.serve(async (req) => {
       const validation = await eligibility.json().catch(() => null);
       if (!eligibility.ok || validation?.status !== "eligible") return json({ error: "Não foi possível confirmar acesso ativo e vigente. O código não foi enviado." }, 403);
       const { data: attempt, error: claimError } = await admin.rpc("claim_support_access_email", { p_email: email, p_actor: user.id });
-      if (claimError || !attempt) return json({ error: "Não foi possível concluir a solicitação." }, 409);
+      if (claimError || !attempt) {
+        const message = claimError?.message ?? "";
+        if (message === "Permissão insuficiente") {
+          return json({ error: "Sua conta não tem permissão para enviar códigos." }, 403);
+        }
+        if (message === "Acesso sem vigência ou não liberado") {
+          return json({ error: "O acesso da aluna não está vigente ou ainda não foi liberado." }, 403);
+        }
+        if (message === "Não foi possível concluir a solicitação." || message.startsWith("Aguarde 60 segundos")) {
+          return json({ error: "Limite de solicitações atingido para este e-mail. Aguarde antes de enviar outro código." }, 429);
+        }
+        console.error("support_email_claim_failed", { code: claimError?.code ?? "missing_attempt" });
+        return json({ error: "Não foi possível registrar o pedido de envio. Consulte o suporte técnico." }, 503);
+      }
       try {
         const { data: snapshot, error: snapshotError } = await admin.rpc("support_student_access", { p_email: email });
         if (snapshotError || !snapshot?.allowed) throw new Error("access_not_allowed");
