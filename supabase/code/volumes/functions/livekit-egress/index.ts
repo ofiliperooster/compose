@@ -97,8 +97,8 @@ function validateGcoreStream(stream: GcoreStream) {
     throw new Error("A Gcore retornou endereços de transmissão inválidos");
   }
   return {
-    pushUrl: safeGcoreIngestUrl(stream.push_url, stream.token, "path"),
-    backupPushUrl: safeGcoreIngestUrl(stream.backup_push_url, stream.token, "path"),
+    pushUrl: safeGcoreIngestUrl(stream.push_url, stream.token, "query"),
+    backupPushUrl: safeGcoreIngestUrl(stream.backup_push_url, stream.token, "query"),
     playerUrl: stream.iframe_url,
     hlsUrl: stream.hls_cmaf_url,
   };
@@ -235,10 +235,10 @@ async function reconcileGcoreOutput(
 
   const remote = await gcoreRequest(`/${lookup.data.stream_id}`);
   const primary = validateGcoreStream(remote).pushUrl;
-  const primaryQuery = safeGcoreIngestUrl(remote.push_url, remote.token, "query");
-  const backup = safeGcoreIngestUrl(remote.backup_push_url, remote.token, "path");
-  const backupQuery = safeGcoreIngestUrl(remote.backup_push_url, remote.token, "query");
-  const candidates = [primary, primaryQuery, backup, backupQuery]
+  const primaryPath = safeGcoreIngestUrl(remote.push_url, remote.token, "path");
+  const backup = safeGcoreIngestUrl(remote.backup_push_url, remote.token, "query");
+  const backupPath = safeGcoreIngestUrl(remote.backup_push_url, remote.token, "path");
+  const candidates = [primary, primaryPath, backup, backupPath]
     .filter((url): url is string => !!url);
   const allowedUrls = new Set(candidates);
   const outputs = (info.streamResults ?? []).filter(
@@ -291,8 +291,8 @@ async function reconcileGcoreOutput(
   console.warn("Gcore ingest reconnecting", {
     sessionId: session.id,
     streamId: lookup.data.stream_id,
-    destination: nextUrl === backup || nextUrl === backupQuery ? "backup" : "primary",
-    keyFormat: nextUrl === primary || nextUrl === backup ? "path" : "query",
+    destination: nextUrl === backup || nextUrl === backupPath ? "backup" : "primary",
+    keyFormat: nextUrl === primary || nextUrl === backup ? "query" : "path",
     primaryLive: remote.live === true,
     backupLive: remote.backup_live === true,
   });
