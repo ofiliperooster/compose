@@ -10,7 +10,7 @@ import {
   WebhookReceiver,
 } from "livekit-server-sdk";
 
-type RecordingAction = "start" | "stop" | "status";
+type RecordingAction = "prepare" | "start" | "stop" | "status";
 type RecordingRequest = { action?: RecordingAction; session_id?: string };
 type EgressInfoLike = {
   egressId?: string;
@@ -256,7 +256,6 @@ async function reconcileGcoreOutput(
   if (claim.error) throw claim.error;
   if (!claim.data) return;
 
-  const currentUrl = activeOutput?.url ?? failedOutput?.url ?? gcoreOutputs.at(-1)?.url;
   // Egress may mask the ingest token in a reported URL. Rotate by the
   // persisted attempt number instead of comparing secret-bearing URLs.
   const nextUrl = backup && Number(lookup.data.recovery_attempts ?? 0) % 2 === 0
@@ -269,31 +268,11 @@ async function reconcileGcoreOutput(
     primaryLive: remote.live === true,
     backupLive: remote.backup_live === true,
   });
-  if (currentUrl === nextUrl) {
-    // No backup URL was supplied; LiveKit cannot add an existing URL twice.
-    try {
-      await egress.updateStream(session.recording_egress_id, [], [currentUrl]);
-    } catch {
-      // The failed output may have been removed by Egress already.
-    }
-    await egress.updateStream(session.recording_egress_id, [nextUrl]);
-  } else {
-    // Replace the destination in one RPC to reduce Edge Function wall time.
-    try {
-      await egress.updateStream(
-        session.recording_egress_id,
-        [nextUrl],
-        currentUrl ? [currentUrl] : [],
-      );
-    } catch {
-      // A masked or already removed URL cannot be removed by UpdateStream.
-      console.warn("Gcore output replacement failed; trying add-only", {
-        sessionId: session.id,
-        streamId: lookup.data.stream_id,
-      });
-      await egress.updateStream(session.recording_egress_id, [nextUrl]);
-    }
-  }
+  // Do not try to remove the failed URL: Egress reports it masked, while
+  // UpdateStream requires the original URL. A failed remove consumed the
+  // function's wall time and prevented the add-only retry from completing.
+  // Gcore's backup URL is a distinct ingest point for the same live stream.
+  await egress.updateStream(session.recording_egress_id, [nextUrl]);
   // Keep status=failed until a later check confirms Gcore live=true.
   // These URLs contain the ingest token and must never be logged or stored.
 }
@@ -485,6 +464,18 @@ Deno.serve(async (req) => {
       .eq("id", body.session_id)
       .maybeSingle();
     if (sessionError || !session?.livekit_room) return json({ error: "Live não encontrada" }, 404);
+
+    if (body.action === "prepare") {
+      if (!["scheduled", "ready", "live"].includes(session.status)) {
+        return json({ error: "Esta Live não pode ser preparada" }, 409);
+      }
+      if (gcoreAutoEnabled(session.id)) {
+        // Provision before the publisher starts, giving a newly created
+        // ingest endpoint time to become available while the studio is set up.
+        await getOrCreateGcoreStream(admin, session);
+      }
+      return json({ prepared: true });
+    }
 
     const egress = new EgressClient(
       liveKitHttpUrl(requiredEnv("LIVEKIT_URL")),
