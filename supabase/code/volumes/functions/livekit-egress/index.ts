@@ -30,6 +30,7 @@ const EGRESS_FAILED = 4;
 const EGRESS_ABORTED = 5;
 const EGRESS_LIMIT_REACHED = 6;
 const TERMINAL_STATUSES = new Set([EGRESS_COMPLETE, EGRESS_FAILED, EGRESS_ABORTED, EGRESS_LIMIT_REACHED]);
+const GCORE_INGEST_GRACE_MS = 60_000;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -203,7 +204,7 @@ async function reconcileGcoreOutput(
       ![EGRESS_STARTING, EGRESS_ACTIVE].includes(Number(info.status))) return;
 
   const lookup = await admin.from("live_gcore_streams")
-    .select("stream_id,status,created_at,recovery_attempts").eq("session_id", session.id).maybeSingle();
+    .select("stream_id,status,recovery_after,recovery_attempts").eq("session_id", session.id).maybeSingle();
   if (lookup.error) throw lookup.error;
 
   // An Egress stream can fail while the MP4 output and overall Egress stay
@@ -225,8 +226,12 @@ async function reconcileGcoreOutput(
   // The Gcore API may have been unavailable when the recording started.
   if (!lookup.data) {
     const created = await getOrCreateGcoreStream(admin, session);
-    await egress.updateStream(session.recording_egress_id,
-      [created.pushUrl, created.backupPushUrl].filter((url): url is string => !!url));
+    const pending = await admin.from("live_gcore_streams").update({
+      status: "pending",
+      recovery_after: new Date(Date.now() + GCORE_INGEST_GRACE_MS).toISOString(),
+    }).eq("session_id", session.id);
+    if (pending.error) throw pending.error;
+    await egress.updateStream(session.recording_egress_id, [created.pushUrl]);
     return;
   }
 
@@ -240,16 +245,27 @@ async function reconcileGcoreOutput(
   // Results can retain an older failed primary after a healthy backup starts.
   const failedOutput = outputs.filter((output) => output.status === 2).at(-1);
 
-  // Gcore's receiving flags are authoritative. With both destinations
-  // attached, the first active Egress result need not be the one Gcore uses.
+  // Gcore's receiving flags are authoritative. After a failover, either
+  // destination may be the one supplying the live signal.
   const receiving = remote.live === true || remote.backup_live === true;
   if (receiving) {
     if (lookup.data.status !== "active") await setGcoreStatus(admin, session.id, "active", true);
     return;
   }
 
+  if (lookup.data.status === "pending" && !lookup.data.recovery_after) {
+    // Older sessions may have been started before the ingest deadline was
+    // stored. Give them a full connection window instead of using the time
+    // when their Gcore stream was created during studio preparation.
+    const pending = await admin.from("live_gcore_streams").update({
+      recovery_after: new Date(Date.now() + GCORE_INGEST_GRACE_MS).toISOString(),
+    }).eq("session_id", session.id).is("recovery_after", null);
+    if (pending.error) throw pending.error;
+    return;
+  }
   const initialSignalTimedOut = lookup.data.status === "pending" &&
-    Date.now() - new Date(lookup.data.created_at).getTime() > 60_000;
+    !!lookup.data.recovery_after &&
+    Date.now() >= new Date(lookup.data.recovery_after).getTime();
   const signalLost = !!failedOutput ||
     (!receiving && (remote.live === false || remote.backup_live === false) &&
       (["active", "failed"].includes(lookup.data.status) || initialSignalTimedOut));
@@ -273,11 +289,25 @@ async function reconcileGcoreOutput(
     primaryLive: remote.live === true,
     backupLive: remote.backup_live === true,
   });
-  // Do not try to remove the failed URL: Egress reports it masked, while
-  // UpdateStream requires the original URL. A failed remove consumed the
-  // function's wall time and prevented the add-only retry from completing.
-  // Gcore's backup URL is a distinct ingest point for the same live stream.
-  await egress.updateStream(session.recording_egress_id, [nextUrl]);
+  // Use the unmasked URLs just fetched from Gcore to switch destinations.
+  // Merely adding a URL already attached to Egress does not restart it.
+  const previousUrl = nextUrl === backup ? primary : backup;
+  if (previousUrl) {
+    try {
+      await egress.updateStream(session.recording_egress_id, [nextUrl], [previousUrl]);
+    } catch {
+      // Egress can drop a failed output before the remove request arrives.
+      // Adding the other destination still allows the ingest to recover.
+      await egress.updateStream(session.recording_egress_id, [nextUrl]);
+    }
+  } else {
+    try {
+      await egress.updateStream(session.recording_egress_id, [], [primary]);
+    } catch {
+      // A failed output may already be absent.
+    }
+    await egress.updateStream(session.recording_egress_id, [primary]);
+  }
   // Keep status=failed until a later check confirms Gcore live=true.
   // These URLs contain the ingest token and must never be logged or stored.
 }
@@ -585,12 +615,20 @@ Deno.serve(async (req) => {
             backupConfigured: !!gcoreBackupPushUrl,
           });
         }
+        if (gcorePushUrl && !pilotPushUrl) {
+          // The stream may have been created well before the professor clicked
+          // Start. The grace period must begin with the actual ingest attempt.
+          const pending = await admin.from("live_gcore_streams").update({
+            status: "pending",
+            recovery_after: new Date(Date.now() + GCORE_INGEST_GRACE_MS).toISOString(),
+          }).eq("session_id", session.id);
+          if (pending.error) throw pending.error;
+        }
         const stream = (gcorePushUrl || gcoreAutoEnabled(session.id)) ? new StreamOutput({
           protocol: StreamProtocol.RTMP,
-          // Gcore's API supplies a distinct backup ingest for this stream.
-          // Publishing to both removes the Edge Function from the critical
-          // path when the primary ingest endpoint drops the connection.
-          urls: [gcorePushUrl, gcoreBackupPushUrl].filter((url): url is string => !!url),
+          // Match the working single-destination pilot. The backup is added
+          // only if the primary loses signal.
+          urls: gcorePushUrl ? [gcorePushUrl] : [],
         }) : undefined;
         const info = await egress.startRoomCompositeEgress(session.livekit_room, { file: output, stream }, {
           layout: "single-speaker",
@@ -600,11 +638,6 @@ Deno.serve(async (req) => {
           webhooks: [{ url: webhookUrl, signingKey: apiKey }],
         });
         startedEgressId = info.egressId;
-        if (gcorePushUrl && !pilotPushUrl) {
-          const activated = await admin.from("live_gcore_streams")
-            .update({ status: "pending" }).eq("session_id", session.id);
-          if (activated.error) console.error("Gcore stream activation failed", activated.error.code);
-        }
         const result = await admin.from("live_sessions").update({
           recording_status: recordingState(info.status),
           recording_egress_id: info.egressId,
