@@ -95,8 +95,12 @@ function validateGcoreStream(stream: GcoreStream) {
       !/^\/cmaf\/[A-Za-z0-9_-]+\/master\.m3u8$/.test(hls.pathname)) {
     throw new Error("A Gcore retornou endereços de transmissão inválidos");
   }
-  return { pushUrl: safeGcoreIngestUrl(stream.push_url, stream.token), playerUrl: stream.iframe_url,
-    hlsUrl: stream.hls_cmaf_url };
+  return {
+    pushUrl: safeGcoreIngestUrl(stream.push_url, stream.token),
+    backupPushUrl: safeGcoreIngestUrl(stream.backup_push_url, stream.token),
+    playerUrl: stream.iframe_url,
+    hlsUrl: stream.hls_cmaf_url,
+  };
 }
 
 async function gcoreRequest(path: string, init?: RequestInit) {
@@ -164,6 +168,10 @@ function safeGcoreIngestUrl(value: string | null | undefined, token?: string | n
   // Gcore authenticates PUSH ingest with a token after '?' (or as an extra
   // path segment). Without it the server accepts TCP and closes RTMPS at once.
   const segments = parsed.pathname.split("/").filter(Boolean);
+  if (token && parsed.search && parsed.search.slice(1) !== token) {
+    // Never send a key that disagrees with the API's token field.
+    throw new Error("A Gcore retornou uma chave de ingestão inconsistente");
+  }
   if (!parsed.search && segments.length < 3) {
     if (!token || !/^[A-Za-z0-9_-]{8,}$/.test(token)) {
       throw new Error("A Gcore não forneceu token de ingestão");
@@ -217,7 +225,8 @@ async function reconcileGcoreOutput(
   // The Gcore API may have been unavailable when the recording started.
   if (!lookup.data) {
     const created = await getOrCreateGcoreStream(admin, session);
-    await egress.updateStream(session.recording_egress_id, [created.pushUrl]);
+    await egress.updateStream(session.recording_egress_id,
+      [created.pushUrl, created.backupPushUrl].filter((url): url is string => !!url));
     return;
   }
 
@@ -228,17 +237,13 @@ async function reconcileGcoreOutput(
   const outputs = (info.streamResults ?? []).filter(
     (output) => !!output.url && allowedUrls.has(output.url),
   );
-  const activeOutput = outputs.find((output) => output.status === 0);
   // Results can retain an older failed primary after a healthy backup starts.
   const failedOutput = outputs.filter((output) => output.status === 2).at(-1);
 
-  // Egress being active does not prove that Gcore is receiving the stream.
-  const receiving = activeOutput?.url === backup
-    ? remote.backup_live === true
-    : activeOutput?.url === primary
-    ? remote.live === true
-    : remote.live === true || remote.backup_live === true;
-  if (receiving && (activeOutput || outputs.length === 0)) {
+  // Gcore's receiving flags are authoritative. With both destinations
+  // attached, the first active Egress result need not be the one Gcore uses.
+  const receiving = remote.live === true || remote.backup_live === true;
+  if (receiving) {
     if (lookup.data.status !== "active") await setGcoreStatus(admin, session.id, "active", true);
     return;
   }
@@ -537,10 +542,13 @@ Deno.serve(async (req) => {
 
       let startedEgressId: string | undefined;
       let gcorePushUrl: string | null = pilotPushUrl;
+      let gcoreBackupPushUrl: string | null = null;
       try {
         if (!gcorePushUrl && gcoreAutoEnabled(session.id)) {
           try {
-            gcorePushUrl = (await getOrCreateGcoreStream(admin, session)).pushUrl;
+            const addresses = await getOrCreateGcoreStream(admin, session);
+            gcorePushUrl = addresses.pushUrl;
+            gcoreBackupPushUrl = addresses.backupPushUrl;
           } catch (gcoreError) {
             // A Gcore API outage must not prevent the LiveKit room and MP4
             // recording from starting. Viewers will use the LiveKit route.
@@ -574,11 +582,15 @@ Deno.serve(async (req) => {
             host: ingest.hostname,
             protocol: ingest.protocol,
             hasAuthentication: !!ingest.search || ingest.pathname.split("/").filter(Boolean).length > 2,
+            backupConfigured: !!gcoreBackupPushUrl,
           });
         }
         const stream = (gcorePushUrl || gcoreAutoEnabled(session.id)) ? new StreamOutput({
           protocol: StreamProtocol.RTMP,
-          urls: gcorePushUrl ? [gcorePushUrl] : [],
+          // Gcore's API supplies a distinct backup ingest for this stream.
+          // Publishing to both removes the Edge Function from the critical
+          // path when the primary ingest endpoint drops the connection.
+          urls: [gcorePushUrl, gcoreBackupPushUrl].filter((url): url is string => !!url),
         }) : undefined;
         const info = await egress.startRoomCompositeEgress(session.livekit_room, { file: output, stream }, {
           layout: "single-speaker",
