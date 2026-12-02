@@ -125,6 +125,26 @@ services:
     expose:
       - "80"
 
+  activecampaign-mail:
+    build: ./activecampaign-mail
+    restart: unless-stopped
+    init: true
+    environment:
+      ACTIVECAMPAIGN_API_URL: ${ACTIVECAMPAIGN_API_URL:-https://conferenciademulheres.api-us1.com}
+      ACTIVECAMPAIGN_API_TOKEN: ${ACTIVECAMPAIGN_API_TOKEN:?Configure o token do ActiveCampaign}
+      RELAY_FROM_EMAIL: ${SMTP_ADMIN_EMAIL}
+      RELAY_FROM_NAME: ${SMTP_SENDER_NAME:-Casa de Isabel}
+      RELAY_SMTP_USER: ${SMTP_USER}
+      RELAY_SMTP_PASSWORD: ${SMTP_PASS}
+      RELAY_STATE_KEY: ${RELAY_STATE_KEY:?Configure a chave de estado}
+      RELAY_AUDIT_SUPABASE_URL: https://api.casadeisabel.com.br
+      RELAY_AUDIT_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY}
+    volumes:
+      - activecampaign-mail-state:/data
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
   auth:
     image: supabase/gotrue:v2.186.0
     restart: unless-stopped
@@ -699,4 +719,5 @@ services:
 
 volumes:
   db-config:
+  activecampaign-mail-state:
   deno-cache:
