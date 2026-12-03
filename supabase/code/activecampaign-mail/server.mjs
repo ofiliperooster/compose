@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { SMTPServer } from 'smtp-server';
 import { simpleParser } from 'mailparser';
 import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
@@ -97,9 +98,8 @@ async function deliver(stream, session) {
 }
 
  // This listener is reachable only across the private Docker network.
-const server = new SMTPServer({
+const smtpOptions = {
   name: 'activecampaign-mail', secure: false,
-  disabledCommands: ['STARTTLS'], allowInsecureAuth: true,
   size: 256 * 1024, maxClients: 10, socketTimeout: 120000,
   authMethods: ['PLAIN', 'LOGIN'], logger: false,
   onAuth(auth, _session, callback) {
@@ -119,8 +119,32 @@ const server = new SMTPServer({
         callback(error instanceof RelayError ? error : new RelayError('internal_error'));
       });
   },
-});
+};
+const tlsPort = 2526;
+const keyFile = join(spool, 'smtp-tls.key');
+const certFile = join(spool, 'smtp-tls.crt');
+try {
+  await Promise.all([readFile(keyFile), readFile(certFile)]);
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error;
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:3072', '-nodes',
+    '-days', '3650', '-subj', '/CN=activecampaign-mail',
+    '-addext', 'subjectAltName=DNS:activecampaign-mail',
+    '-addext', 'basicConstraints=critical,CA:TRUE',
+    '-addext', 'extendedKeyUsage=serverAuth',
+    '-keyout', keyFile, '-out', certFile], { stdio: 'ignore' });
+}
+const [key, cert, roots] = await Promise.all([
+  readFile(keyFile), readFile(certFile), readFile('/etc/ssl/certs/ca-certificates.crt'),
+]);
+await writeFile('/smtp-trust/ca-bundle.pem.tmp', Buffer.concat([roots, Buffer.from('\n'), cert]), { mode: 0o644 });
+await rename('/smtp-trust/ca-bundle.pem.tmp', '/smtp-trust/ca-bundle.pem');
+
+const server = new SMTPServer({ ...smtpOptions, disabledCommands: ['STARTTLS'], allowInsecureAuth: true });
+const tlsServer = new SMTPServer({ ...smtpOptions, key, cert });
+tlsServer.on('error', () => console.error(JSON.stringify({ event: 'smtp_tls_server_error' })));
+tlsServer.listen(tlsPort, '0.0.0.0', () => log('relay_tls_ready', null, { port: tlsPort }));
 server.on('error', () => console.error(JSON.stringify({ event: 'smtp_server_error' })));
 const port = Number(process.env.RELAY_PORT || 2525);
 server.listen(port, '0.0.0.0', () => log('relay_ready', null, { port }));
-process.on('SIGTERM', () => server.close(() => process.exit(0)));
+process.on('SIGTERM', () => { server.close(); tlsServer.close(); });

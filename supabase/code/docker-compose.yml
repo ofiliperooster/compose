@@ -141,12 +141,20 @@ services:
       RELAY_AUDIT_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY}
     volumes:
       - activecampaign-mail-state:/data
+      - activecampaign-smtp-trust:/smtp-trust
+    healthcheck:
+      test: ["CMD", "node", "-e", "const s=require('node:net').connect(2526,'127.0.0.1');s.on('connect',()=>s.end());s.on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
 
   auth:
     image: supabase/gotrue:v2.186.0
+    volumes:
+      - activecampaign-smtp-trust:/smtp-trust:ro
     restart: unless-stopped
     healthcheck:
       test:
@@ -167,7 +175,10 @@ services:
         condition: service_healthy
       mail-templates:
         condition: service_started
+      activecampaign-mail:
+        condition: service_healthy
     environment:
+      SSL_CERT_FILE: /smtp-trust/ca-bundle.pem
       GOTRUE_API_HOST: 0.0.0.0
       GOTRUE_API_PORT: 9999
       API_EXTERNAL_URL: ${API_EXTERNAL_URL}
@@ -203,7 +214,7 @@ services:
       GOTRUE_RATE_LIMIT_EMAIL_SENT: "${AUTH_EMAIL_GLOBAL_LIMIT:-1000/1h}"
       GOTRUE_SMTP_ADMIN_EMAIL: ${SMTP_ADMIN_EMAIL}
       GOTRUE_SMTP_HOST: ${SMTP_HOST}
-      GOTRUE_SMTP_PORT: ${SMTP_PORT}
+      GOTRUE_SMTP_PORT: "2526"
       GOTRUE_SMTP_USER: ${SMTP_USER}
       GOTRUE_SMTP_PASS: ${SMTP_PASS}
       GOTRUE_SMTP_SENDER_NAME: ${SMTP_SENDER_NAME}
@@ -721,4 +732,5 @@ services:
 volumes:
   db-config:
   activecampaign-mail-state:
+  activecampaign-smtp-trust:
   deno-cache:
