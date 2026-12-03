@@ -10,6 +10,23 @@ export class DeliveryAudit {
     this.key = key;
     this.fetch = fetchImpl;
   }
+  async exceedsBurstLimit(email, id) {
+    const query = new URLSearchParams({
+      select: 'id',
+      email: `eq.${email}`,
+      source: 'eq.smtp',
+      id: `neq.${id}`,
+      requested_at: `gt.${new Date(Date.now() - 120000).toISOString()}`,
+      limit: '20',
+    });
+    const response = await this.fetch(`${this.url}/rest/v1/access_email_attempts?${query}`, {
+      redirect: 'error', signal: AbortSignal.timeout(10000),
+      headers: { apikey: this.key, Authorization: `Bearer ${this.key}` },
+    });
+    if (!response.ok) throw new Error('delivery_audit_unavailable');
+    return (await response.json()).length >= 20;
+  }
+
   async record(email, state, errorCode = null) {
     const status = state.phase === 'accepted' ? 'accepted'
       : ['uncertain', 'dispatching', 'smtp_dispatching'].includes(state.phase) ? 'uncertain'

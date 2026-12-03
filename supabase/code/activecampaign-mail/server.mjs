@@ -72,6 +72,9 @@ async function deliver(stream, session) {
   };
   // Do not send if recording the attempt is unavailable. Accepted persisted
   // submissions may retry this write, but routeMessage will not resend them.
+  if (state.phase === 'new' && await audit.exceedsBurstLimit(to, id)) {
+    throw new RelayError('email_burst_limit', 451);
+  }
   await audit.record(to, state);
   try {
     state.provider = 'activecampaign';
