@@ -1,3 +1,4 @@
+import { hotmartFetch } from "../hotmart-auth/request-queue.ts";
 import { createClient, type User } from "npm:@supabase/supabase-js@2.114.0";
 import { extractHotmartCohort } from "../hotmart-auth/cohort.ts";
 import { cancelledStatuses, compareSubscriptionPeriods, currentStatuses, isSubscriptionEligible, subscriptionPeriod } from "../hotmart-auth/subscription-period.ts";
@@ -64,13 +65,11 @@ function serviceClient() {
 }
 
 async function fetchWithTimeout(input: string | URL, init: RequestInit, timeoutMs = 15_000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(input, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  return hotmartFetch(input, init, timeoutMs, async (pauseMs = 0) => {
+    const { data, error } = await serviceClient().rpc("reserve_hotmart_request", { p_pause_ms: pauseMs });
+    if (error || typeof data !== "number") throw new Error("hotmart_queue_unavailable");
+    return data;
+  });
 }
 
 async function hotmartAccessToken() {
@@ -501,7 +500,8 @@ Deno.serve(async (req) => {
     let lookup: EligibilityLookup;
     try {
       lookup = await liveEligibleSubscription(admin, email);
-    } catch {
+    } catch (error) {
+      console.warn("student_access_hotmart_failed", { reason: error instanceof Error && /^hotmart_(queue_busy|queue_unavailable)$/.test(error.message) ? error.message : error instanceof Error && error.name === "TimeoutError" ? "timeout" : "upstream_error" });
       return json({ error: "hotmart_unavailable", message: "Não foi possível confirmar a assinatura na Hotmart." }, 503);
     }
 

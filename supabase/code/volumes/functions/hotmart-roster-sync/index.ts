@@ -1,3 +1,4 @@
+import { hotmartFetch } from "../hotmart-auth/request-queue.ts";
 import { createClient } from "@supabase/supabase-js";
 import { extractHotmartCohort } from "../hotmart-auth/cohort.ts";
 import { cancelledStatuses, compareSubscriptionPeriods, currentStatuses, isSubscriptionEligible, subscriptionPeriod } from "../hotmart-auth/subscription-period.ts";
@@ -80,18 +81,11 @@ function serviceClient() {
 class HotmartRequestTimeout extends Error {}
 
 async function fetchWithTimeout(input: string | URL, init: RequestInit, timeoutMs = 25_000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(input, { ...init, signal: controller.signal });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") {
-      throw new HotmartRequestTimeout(`A Hotmart não respondeu em ${Math.round(timeoutMs / 1000)} segundos. Tente novamente.`);
-    }
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
+  return hotmartFetch(input, init, timeoutMs, async (pauseMs = 0) => {
+    const { data, error } = await serviceClient().rpc("reserve_hotmart_request", { p_pause_ms: pauseMs });
+    if (error || typeof data !== "number") throw new Error("hotmart_queue_unavailable");
+    return data;
+  });
 }
 
 async function requireStaff(req: Request) {
