@@ -426,6 +426,7 @@ services:
       REQUEST_ALLOW_X_FORWARDED_PATH: "true"
       FILE_SIZE_LIMIT: "10737418240"
       STORAGE_BACKEND: file
+      STORAGE_FILE_ETAG_ALGORITHM: mtime
       # S3 bucket when using S3 backend, directory name when using 'file'
       GLOBAL_S3_BUCKET: ${GLOBAL_S3_BUCKET}
       # S3 Backend configuration
